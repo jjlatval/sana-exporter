@@ -5,6 +5,12 @@
 //   node export.js
 //   node export.js --workspace https://sana.ai/<workspace-id>   (pick a workspace explicitly;
 //                                                                or set SANA_WORKSPACE)
+//   node export.js --only folders     only the calls in folders
+//   node export.js --only meetings    only the calls that are in no folder
+//
+// By default it exports every folder, then the calls under Meetings in the sidebar
+// that are in no folder. Those are saved as if they sat in a folder called
+// "Unfiled meetings".
 //
 // A Chrome window opens. On the first run, log in to Sana yourself (SSO, password,
 // whatever your workspace uses). Without --workspace, the workspace is read from
@@ -47,6 +53,16 @@ if (workspaceArg) {
   }
   WORKSPACE = `https://sana.ai/${id}`;
 }
+
+const ONLY = args.only;
+if (ONLY !== undefined && !['folders', 'meetings'].includes(ONLY)) {
+  console.error('--only must be "folders" or "meetings"');
+  process.exit(1);
+}
+
+// Calls in no folder are logged under this pseudo-folder, so resuming and
+// organize.js treat them like any other folder.
+const UNFILED = { id: '_meetings', name: 'Unfiled meetings', position: 9999 };
 
 const DATA_DIR = path.resolve(args.dir || '.');
 const USER_DATA_DIR = path.join(DATA_DIR, '.sana-browser-profile');
@@ -96,11 +112,14 @@ function loadLog() {
   const done = new Set();
   const downloaded = new Map();
   const owners = new Map();
-  if (!fs.existsSync(LOG_CSV)) return { done, downloaded, owners };
+  // inFolders: calls logged under a real folder. They are left out of "Unfiled meetings".
+  const inFolders = new Set();
+  if (!fs.existsSync(LOG_CSV)) return { done, downloaded, owners, inFolders };
 
   const rows = latestRows(readCsvObjects(LOG_CSV));
   const onDisk = [];
   for (const r of rows) {
+    if (r.folderId !== UNFILED.id) inFolders.add(r.assetId);
     if (r.status === 'skipped_no_transcript') done.add(`${r.folderId}|||${r.assetHref}`);
     if (r.status !== 'downloaded') continue;
     const file = path.join(DOWNLOAD_DIR, r.savedFilename);
@@ -133,7 +152,7 @@ function loadLog() {
     console.log(`${rejected} earlier downloads contain a different call than their name says.`);
     console.log(`Moved them to ${REJECTED_DIR}; they will be downloaded again.`);
   }
-  return { done, downloaded, owners };
+  return { done, downloaded, owners, inFolders };
 }
 
 // Never overwrite an existing file, including ones from earlier runs.
@@ -236,6 +255,44 @@ async function collectAllItemsInFolder(page, folderId) {
   return items;
 }
 
+// The "Meetings" button in the sidebar opens a panel listing every meeting, newest
+// first, that loads more as you scroll. Its links carry no "Meeting" label: the
+// title and date are the last two lines (the lines before them are avatar initials).
+async function collectMeetings(page) {
+  await page.goto(WORKSPACE, { waitUntil: 'domcontentloaded' });
+  const button = page.getByRole('button', { name: 'Meetings', exact: true });
+  console.log('  Waiting for the Meetings button in the sidebar (up to 2 minutes)...');
+  await button.waitFor({ timeout: 120000 });
+  await button.click();
+  const appeared = await page.waitForSelector(CALL_LINK, { timeout: 20000 }).then(() => true, () => false);
+  if (!appeared) return [];
+  await page.waitForTimeout(1500);
+
+  const items = new Map();
+  let stableRounds = 0;
+  for (let i = 0; i < 5000 && stableRounds < 8; i++) {
+    const found = await page.$$eval(CALL_LINK, (anchors) => anchors.map((a) => {
+      const lines = (a.innerText || '').split('\n').map((l) => l.trim()).filter(Boolean);
+      return { href: a.getAttribute('href'), title: lines[lines.length - 2] || 'Untitled', date: lines[lines.length - 1] || '' };
+    }));
+    const before = items.size;
+    for (const it of found) if (it.href && !items.has(it.href)) items.set(it.href, it);
+    stableRounds = items.size === before ? stableRounds + 1 : 0;
+    if (i % 20 === 0) console.log(`  ${items.size} meetings listed so far...`);
+
+    // Scroll the panel (the nearest scrollable box around the list) to its end.
+    await page.evaluate((sel) => {
+      let el = document.querySelector(sel);
+      while (el && !(el.scrollHeight > el.clientHeight + 20 && /auto|scroll/.test(getComputedStyle(el).overflowY))) {
+        el = el.parentElement;
+      }
+      if (el) el.scrollTop = el.scrollHeight;
+    }, CALL_LINK);
+    await page.waitForTimeout(stableRounds ? 1200 : 500);
+  }
+  return [...items.values()];
+}
+
 async function downloadTranscriptForCall(page, href) {
   // Calls differ only after the '#' (.../agent#with=<id>), so going straight from one
   // call to the next is an in-page hash change: Sana keeps the previous call open
@@ -282,7 +339,7 @@ async function downloadTranscriptForCall(page, href) {
 
 (async () => {
   fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
-  const { done, downloaded, owners } = loadLog();
+  const { done, downloaded, owners, inFolders } = loadLog();
 
   const context = await chromium.launchPersistentContext(USER_DATA_DIR, {
     headless: false,
@@ -307,18 +364,7 @@ async function downloadTranscriptForCall(page, href) {
     console.log(`Detected workspace: ${WORKSPACE} (pass --workspace to choose another one)`);
   }
 
-  await page.goto(`${WORKSPACE}/folders`, { waitUntil: 'domcontentloaded' });
-  console.log('Waiting for the folder sidebar to appear (up to 2 minutes)...');
-  await page.waitForSelector('a[href*="/folders/"]', { timeout: 120000 });
-
-  const folders = await collectFolders(page);
-  console.log(`Found ${folders.length} folders.`);
-
-  for (const folder of folders) {
-    console.log(`\n=== Folder ${folder.position}: ${folder.name} (${folder.id}) ===`);
-    const items = await collectAllItemsInFolder(page, folder.id);
-    console.log(`  ${items.length} calls found.`);
-
+  async function exportCalls(folder, items) {
     for (const item of items) {
       const key = `${folder.id}|||${item.href}`;
       if (done.has(key)) {
@@ -376,6 +422,33 @@ async function downloadTranscriptForCall(page, href) {
         appendLogRow({ ...logRow, savedFilename: '', status: `error: ${err.message}`.slice(0, 200) });
       }
     }
+  }
+
+  if (ONLY !== 'meetings') {
+    await page.goto(`${WORKSPACE}/folders`, { waitUntil: 'domcontentloaded' });
+    console.log('Waiting for the folder sidebar to appear (up to 2 minutes)...');
+    const hasFolders = await page.waitForSelector('a[href*="/folders/"]', { timeout: 120000 }).then(() => true, () => false);
+    const folders = hasFolders ? await collectFolders(page) : [];
+    console.log(`Found ${folders.length} folders.`);
+
+    for (const folder of folders) {
+      console.log(`\n=== Folder ${folder.position}: ${folder.name} (${folder.id}) ===`);
+      const items = await collectAllItemsInFolder(page, folder.id);
+      console.log(`  ${items.length} calls found.`);
+      for (const it of items) inFolders.add((it.href.split('with=')[1] || '').trim());
+      await exportCalls(folder, items);
+    }
+  }
+
+  if (ONLY !== 'folders') {
+    console.log(`\n=== Meetings that are in no folder (saved as "${UNFILED.name}") ===`);
+    const all = await collectMeetings(page);
+    const unfiled = all.filter((it) => !inFolders.has((it.href.split('with=')[1] || '').trim()));
+    console.log(`  ${all.length} meetings listed, ${all.length - unfiled.length} of them are in a folder, ${unfiled.length} are not.`);
+    if (ONLY === 'meetings' && !inFolders.size) {
+      console.log('  No folder export in download_log.csv yet, so calls that are also in folders are included.');
+    }
+    await exportCalls(UNFILED, unfiled);
   }
 
   console.log('\nAll done. See download_log.csv for the full mapping.');

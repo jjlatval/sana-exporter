@@ -6,7 +6,7 @@
 
 Sana AI records and transcribes your meetings, but gives you no way to get those transcripts out in bulk: no API for transcripts and no "export all" button. The only way out is to open each call and click **Download transcript (.docx)**, one at a time. With hundreds or thousands of calls, that isn't realistic, whether you're leaving Sana, backing up your data, or moving your meeting archive to Google Drive, SharePoint or your own tools.
 
-This repository does those clicks for you. It drives the normal Sana web app in a real Chrome window with your own login, downloads every transcript in every folder, and then sorts them into a clean folder tree that's ready to upload anywhere.
+This repository does those clicks for you. It drives the normal Sana web app in a real Chrome window with your own login, downloads every transcript, both the ones in folders and the ones that are in no folder, and then sorts them into a clean folder tree that's ready to upload anywhere.
 
 Along the way it fixes two things Sana allows that normal file storage handles badly:
 
@@ -49,7 +49,16 @@ npx playwright install chromium
 node export.js
 ```
 
-A Chrome window opens on sana.ai. Log in the way you normally do (SSO, password, etc.). As soon as your workspace opens, the script reads its address from the address bar and starts walking through every folder.
+A Chrome window opens on sana.ai. Log in the way you normally do (SSO, password, etc.). As soon as your workspace opens, the script reads its address from the address bar and starts walking through every folder. After the folders, it opens **Meetings** in the sidebar and downloads the calls that are in no folder. They're saved as if they were in a folder called `Unfiled meetings`.
+
+Only want one of the two?
+
+```bash
+node export.js --only folders     # just the calls in folders
+node export.js --only meetings    # just the calls that are in no folder
+```
+
+`--only meetings` decides what's "in a folder" from `download_log.csv`, so run it after a folder export. With no folder export yet, it downloads every call under Meetings.
 
 Your workspace lives at an address like `https://sana.ai/AbCdEf123456`. The random part is your workspace id, and it's different for every company. If you belong to several workspaces, or detection doesn't work, pass it yourself:
 
@@ -61,7 +70,7 @@ You only log in once: the session is kept in `.sana-browser-profile/`. The scrip
 
 | Output | What it is |
 |---|---|
-| `transcripts/` | One `.docx` per call: `YYYY-MM-DD_<Sana folder>_<call title>.docx` |
+| `transcripts/` | One `.docx` per call: `YYYY-MM-DD_<Sana folder>_<call title>.docx` (`Unfiled meetings` for calls in no folder) |
 | `download_log.csv` | One row per folder and call: folder and call ids, date, file name, status |
 
 You can stop it with Ctrl+C and run it again whenever you like. Finished calls are skipped and failed ones are retried. Expect about 200 calls an hour, so a few thousand calls take a night. Run it once more at the end to retry the calls that timed out.
@@ -93,7 +102,7 @@ This writes `folder_mapping.csv`, one row per Sana folder:
 | Acme | mN34oP56qR78 | 12 | Acme |
 | Acme - Project X | sT90uV12wX34 | 15 | Acme - Project X |
 
-Folders with the same name already point at the same place. Open the file in Excel, Numbers or Google Sheets and edit the `drive_folder` column:
+Calls that are in no folder get a row of their own, `Unfiled meetings` (id `_meetings`). Folders with the same name already point at the same place. Open the file in Excel, Numbers or Google Sheets and edit the `drive_folder` column:
 
 - **Merge:** give several Sana folders the same value, e.g. `Acme`
 - **Nest:** use `/` for subfolders, e.g. `Acme/Project X`
@@ -112,6 +121,12 @@ This creates `drive_upload/`. Files are named `YYYY-MM-DD Call title.docx` so th
 | `--duplicates first` | A call that's in several Sana folders goes only into the first one instead of each |
 | `--out <folder>` | Write somewhere other than `drive_upload/` |
 | `--log`, `--transcripts`, `--mapping` | Read inputs from other paths |
+
+If you made `folder_mapping.csv` before exporting the unfiled meetings, add this row to it (or run `init-mapping --force` and redo your edits), otherwise `build` leaves them out:
+
+```
+9999,Unfiled meetings,_meetings,0,Unfiled meetings
+```
 
 To try a different layout, edit the mapping, delete `drive_upload/` and run `build` again. Your downloads are never touched.
 
@@ -135,7 +150,7 @@ All of these are in `.gitignore`. Never commit them or upload them anywhere publ
 
 ## Limitations
 
-- It automates the Sana web UI, so a Sana redesign can break it. If a step stops working, the selectors in `export.js` (`collectFolders`, `scrapeListItems`, `downloadTranscriptForCall`) are the place to look. Pull requests are welcome.
+- It automates the Sana web UI, so a Sana redesign can break it. If a step stops working, the selectors in `export.js` (`collectFolders`, `scrapeListItems`, `collectMeetings`, `downloadTranscriptForCall`) are the place to look. Pull requests are welcome.
 - Only meeting transcripts are exported, not AI summaries, chats or uploaded documents.
 - Sana shows dates without a year for the current year, so the year is inferred.
 
